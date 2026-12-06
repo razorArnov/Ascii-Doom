@@ -1,25 +1,43 @@
 # ESP32-S3 DOOM-ASCII
 
-Real **DOOM (`doomgeneric`)** ported to **ESP-IDF (v5.5)** for the **Waveshare ESP32-S3-Touch-LCD-7C**, running shareware **`doom1.wad`** directly out of 16 MB OPI PSRAM with dual-screen control:
+DOOM (`doomgeneric`) running on a **Waveshare ESP32-S3-Touch-LCD-7C** using ESP-IDF v5.5 and `doom1.wad` in 16 MB PSRAM.
 
-1. **Web Browser Main Screen (`Core 0`):** Hosts an open SoftAP (`ESP32-DOOM` at `http://192.168.4.1/`) plus optional router STA mode, streaming `160x50` `[char, rgb332]` binary frames at ~30 FPS over `/ws` to a full-screen Color/Green/Amber ASCII viewer with keyboard controls.
-2. **7" Touchscreen Controller & HUD (`Core 1`):** `800x480` RGB565 double-buffered UI featuring 4-way arrow buttons, `STR <` / `> STR` strafe, `HP`/`ARMOR`/`AMMO`/`KILLS`, real-time DOOM Marine face (`STF...`), `MENU`/`OK`, and circular `FIRE` / `USE` buttons polled at `10 ms` over GT911 (`I2C0`) independently of LCD VSYNC.
-3. **Speaker Audio (`Core 0`):** Mixes 8-channel DOOM WAD sound effects (`i_sound_esp.c`) and synthesized SFX (`audio_sfx.c`) over `I2S1` to the onboard ES8389 codec at `16 kHz` stereo.
+## Overview
 
-## Optional Router Wi-Fi Config
+- **Display (Browser):** Streams `160x50` color ASCII frames over WebSocket (`/ws`) at ~30 FPS to a fullscreen web client.
+- **Controller & HUD (7" LCD):** `800x480` RGB565 interface with 4-way movement arrows, strafe buttons, live `HP`/`ARMOR`/`AMMO`/`KILLS`, DOOM status face, `MENU`/`OK`, and circular `FIRE` / `USE` buttons over GT911 touch.
+- **Audio:** 16 kHz stereo WAD sound effects and SFX mixing over I2S1 to the onboard ES8389 codec.
 
-Copy [main/wifi_secrets.example.h](main/wifi_secrets.example.h) to `main/wifi_secrets.h` (git-ignored) and set `DOOM_STA_SSID` / `DOOM_STA_PASS` if you also want the board to join your router alongside the `ESP32-DOOM` SoftAP.
+## Layout
 
-## Build & Flash
+- `main/main.c` - Hardware init and task startup
+- `main/touch_gamepad.c` - Touch polling, button layout, and LCD HUD rendering
+- `main/web_server.c` & `main/index.html` - Wi-Fi AP/STA server, WebSocket frame streamer, and browser viewer
+- `main/audio_sfx.c` - I2S1 / ES8389 audio output
+- `components/doomgeneric` - DOOM engine, PSRAM WAD loader, and sound/video/input bindings
+
+## Wi-Fi Configuration (Optional)
+
+By default, the board creates an open access point named `ESP32-DOOM` at `http://192.168.4.1/`.
+
+To also connect to a local router:
 
 ```bash
-# Source your ESP-IDF environment first:
-# source ~/esp/esp-idf/export.sh
+cp main/wifi_secrets.example.h main/wifi_secrets.h
+```
+
+Edit `main/wifi_secrets.h` with your `DOOM_STA_SSID` and `DOOM_STA_PASS` (`wifi_secrets.h` is ignored by git).
+
+## Build and Flash
+
+```bash
 idf.py build
 idf.py -p /dev/cu.usbmodem14101 flash monitor
 ```
 
-Flashes bootloader, partition table, `esp32_ascii_doom.bin`, and `doom1.wad` (`0x410000`).
+This flashes the bootloader, partition table, firmware, and `doom1.wad` at `0x410000`.
 
-1. Connect to **`ESP32-DOOM`** (`http://192.168.4.1/`) or the board's router IP shown in serial logs.
-2. Tap **`OK`** (`ENTER`) on the 7" touchscreen to start, or use **`W/S/A/D/Q/E/Space/F/Enter/Esc/1-7/Tab`** in the browser.
+## Controls
+
+- **Touchscreen:** Arrows move/turn, `STR <` / `> STR` strafe, `FIRE` shoots, `USE` opens doors/switches, `MENU` opens menu, `OK` confirms.
+- **Keyboard (Browser):** `W/S` move, `A/D` turn, `Q/E` strafe, `Space` fire, `F` use, `1-7` weapons, `Tab` automap, `Enter` / `Esc` menu.
