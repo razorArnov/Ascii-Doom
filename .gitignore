@@ -1,0 +1,12 @@
+# ESP-IDF build & component cache
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# Local secrets & OS metadata
+main/wifi_secrets.h
+.DS_Store
+*.swp
+*.swo
+*~

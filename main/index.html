@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ESP32-S3 DOOM-ASCII</title>
+<style>
+  :root {
+    --phosphor: #33ff66;
+    --phosphor-dim: #14662a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #020302;
+    color: var(--phosphor);
+    font-family: "Courier New", Courier, monospace;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  pre#screen {
+    margin: 0;
+    font-size: min(1.03vw, 1.88vh);
+    line-height: 1.06;
+    letter-spacing: 0.01em;
+    font-weight: bold;
+    user-select: none;
+    white-space: pre;
+    text-align: left;
+  }
+  .hud {
+    position: fixed;
+    top: 10px;
+    right: 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(8, 12, 9, 0.72);
+    border: 1px solid rgba(51, 255, 102, 0.25);
+    font-size: 11px;
+    color: #c2d6c8;
+    opacity: 0.42;
+    transition: opacity 0.2s ease;
+    z-index: 10;
+  }
+  .hud:hover, body.hud-hot .hud {
+    opacity: 0.96;
+  }
+  .badge {
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--phosphor-dim);
+    background: rgba(51, 255, 102, 0.08);
+    font-weight: bold;
+  }
+  .badge.off {
+    color: #ff6b6b;
+    border-color: #662222;
+    background: rgba(255, 80, 80, 0.1);
+  }
+  button {
+    background: #102016;
+    color: #d7ffe2;
+    border: 1px solid var(--phosphor-dim);
+    border-radius: 4px;
+    padding: 3px 9px;
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  button:hover { background: #183222; }
+  .hint {
+    position: fixed;
+    left: 12px;
+    bottom: 8px;
+    font-size: 11px;
+    color: #88a892;
+    opacity: 0.35;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+  body.hud-hot .hint { opacity: 0.85; }
+</style>
+</head>
+<body>
+  <pre id="screen">Connecting to ESP32-DOOM WebSocket...</pre>
+
+  <div class="hud">
+    <span id="fps" class="badge">0 FPS</span>
+    <span id="status" class="badge off">CONNECTING</span>
+    <button id="modeBtn" type="button">Mode: Color</button>
+    <button id="fsBtn" type="button">Fullscreen</button>
+  </div>
+
+  <div class="hint">
+    KB: <b>W/S</b> Move &middot; <b>A/D</b> Turn &middot; <b>Q/E</b> Strafe &middot; <b>SPACE</b> Fire &middot; <b>F</b> Use &middot; <b>ENTER/ESC</b> Menu &middot; <b>1-7</b> Weapon &middot; <b>TAB</b> Map
+  </div>
+
+<script>
+(() => {
+  const screenEl = document.getElementById('screen');
+  const statusEl = document.getElementById('status');
+  const fpsEl = document.getElementById('fps');
+  const modeBtn = document.getElementById('modeBtn');
+  const fsBtn = document.getElementById('fsBtn');
+
+  const COLS = 160;
+  const ROWS = 50;
+  const EXPECTED_BYTES = COLS * ROWS * 2;
+
+  /* RGB332 -> CSS lookup with a mild brightness lift (keeps pure black black) */
+  const PAL = new Array(256);
+  const lift = (v) => (v === 0 ? 0 : Math.min(255, Math.round(v * 1.35 + 12)));
+  for (let i = 0; i < 256; i++) {
+    const r = lift(((i >> 5) & 7) * 36);
+    const g = lift(((i >> 2) & 7) * 36);
+    const b = lift((i & 3) * 85);
+    PAL[i] = `rgb(${r},${g},${b})`;
+  }
+
+  let hudTimer = 0;
+  window.addEventListener('mousemove', () => {
+    document.body.classList.add('hud-hot');
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => document.body.classList.remove('hud-hot'), 1800);
+  });
+
+  let ws = null;
+  let frames = 0;
+  let mode = 0; /* 0 = Color ASCII, 1 = Green CRT, 2 = Amber CRT */
+  let keyMask = 0;
+  let lastSentMask = -1;
+  let latestFrame = null;
+  let rafPending = false;
+
+  const KEY_BITS = {
+    KeyW: 1 << 0, ArrowUp: 1 << 0,
+    KeyS: 1 << 1, ArrowDown: 1 << 1,
+    KeyA: 1 << 2, ArrowLeft: 1 << 2,
+    KeyD: 1 << 3, ArrowRight: 1 << 3,
+    KeyQ: 1 << 4, Comma: 1 << 4,
+    KeyE: 1 << 5, Period: 1 << 5,
+    Space: 1 << 6, ControlLeft: 1 << 6, ControlRight: 1 << 6,
+    KeyF: 1 << 7,
+    Enter: 1 << 8,
+    Escape: 1 << 9,
+    ShiftLeft: 1 << 10, ShiftRight: 1 << 10,
+    Tab: 1 << 11,
+    KeyY: 1 << 13,
+  };
+
+  function sendKeys() {
+    if (ws && ws.readyState === WebSocket.OPEN && keyMask !== lastSentMask) {
+      lastSentMask = keyMask;
+      ws.send('K:' + keyMask);
+    }
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code >= 'Digit1' && e.code <= 'Digit7') {
+      e.preventDefault();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send('W:' + e.code.slice(5));
+      }
+      return;
+    }
+    const bit = KEY_BITS[e.code];
+    if (bit) {
+      e.preventDefault();
+      if ((keyMask & bit) === 0) {
+        keyMask |= bit;
+        sendKeys();
+      }
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    const bit = KEY_BITS[e.code];
+    if (bit) {
+      e.preventDefault();
+      if ((keyMask & bit) !== 0) {
+        keyMask &= ~bit;
+        sendKeys();
+      }
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    keyMask = 0;
+    sendKeys();
+  });
+
+  modeBtn.addEventListener('click', () => {
+    mode = (mode + 1) % 3;
+    if (mode === 0) {
+      modeBtn.textContent = 'Mode: Color';
+      screenEl.style.color = '';
+      screenEl.style.textShadow = 'none';
+    } else if (mode === 1) {
+      modeBtn.textContent = 'Mode: Green CRT';
+      screenEl.style.color = '#44ff77';
+      screenEl.style.textShadow = '0 0 6px rgba(51,255,102,0.5)';
+    } else {
+      modeBtn.textContent = 'Mode: Amber CRT';
+      screenEl.style.color = '#ffc020';
+      screenEl.style.textShadow = '0 0 6px rgba(255,176,0,0.5)';
+    }
+  });
+
+  fsBtn.addEventListener('click', () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    } else {
+      document.exitFullscreen().catch(() => {});
+    }
+  });
+
+  setInterval(() => {
+    fpsEl.textContent = frames + ' FPS';
+    frames = 0;
+  }, 1000);
+
+  function escCh(code) {
+    if (code === 60) return '&lt;';
+    if (code === 62) return '&gt;';
+    if (code === 38) return '&amp;';
+    return String.fromCharCode(code);
+  }
+
+  function renderFrame(bytes) {
+    if (mode !== 0) {
+      let out = '';
+      let p = 0;
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          out += String.fromCharCode(bytes[p]);
+          p += 2;
+        }
+        if (r < ROWS - 1) out += '\n';
+      }
+      screenEl.textContent = out;
+      return;
+    }
+
+    const parts = [];
+    let p = 0;
+    for (let r = 0; r < ROWS; r++) {
+      let runCol = -1;
+      let runStr = '';
+      for (let c = 0; c < COLS; c++) {
+        const ch = bytes[p];
+        const col = bytes[p + 1];
+        p += 2;
+        if (ch === 32) {
+          runStr += ' ';
+          continue;
+        }
+        if (col !== runCol) {
+          if (runStr.length > 0) {
+            if (runCol < 0) parts.push(runStr);
+            else parts.push('<span style="color:', PAL[runCol], '">', runStr, '</span>');
+            runStr = '';
+          }
+          runCol = col;
+        }
+        runStr += escCh(ch);
+      }
+      if (runStr.length > 0) {
+        if (runCol < 0) parts.push(runStr);
+        else parts.push('<span style="color:', PAL[runCol], '">', runStr, '</span>');
+      }
+      if (r < ROWS - 1) parts.push('\n');
+    }
+    screenEl.innerHTML = parts.join('');
+  }
+
+  function scheduleRender() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      if (latestFrame) {
+        renderFrame(latestFrame);
+        frames++;
+      }
+    });
+  }
+
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      statusEl.textContent = 'LIVE';
+      statusEl.classList.remove('off');
+      lastSentMask = -1;
+      sendKeys();
+    };
+
+    ws.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < EXPECTED_BYTES) return;
+      latestFrame = new Uint8Array(ev.data);
+      scheduleRender();
+    };
+
+    ws.onclose = () => {
+      statusEl.textContent = 'RECONNECTING';
+      statusEl.classList.add('off');
+      setTimeout(connect, 1000);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>
